@@ -321,7 +321,7 @@ def main():
     if not pending_items:
         log("✅ All samples already evaluated")
         # Calculate final statistics
-        calculate_statistics(args.output)
+        calculate_statistics(args.output, data)
         return
     
     log(f"🚀 Starting evaluation ({len(pending_items)} pending)...")
@@ -371,17 +371,31 @@ def main():
     log(f"   Output: {args.output}")
     
     # Calculate final statistics
-    calculate_statistics(args.output)
+    calculate_statistics(args.output, data)
 
 
-def calculate_statistics(output_path):
-    """Calculate and display final statistics."""
+def calculate_statistics(output_path, input_data=None):
+    """Calculate and display final statistics.
+
+    Tasks whose judge call failed are not written to the output file (so a rerun grades them again).
+    When ``input_data`` is given, the Solving Rate is computed over all input tasks and the ungraded
+    ones are counted as score 0, as the "counted as score 0" label says.
+    """
     if not os.path.exists(output_path):
         return
     
     data = load_jsonl(output_path)
+    ungraded_items = []
+    if input_data is not None:
+        graded_ids = {get_task_id(item) for item in data}
+        seen_ids = set()
+        for item in input_data:
+            task_id = get_task_id(item)
+            if task_id not in graded_ids and task_id not in seen_ids:
+                ungraded_items.append(item)
+            seen_ids.add(task_id)
     
-    total = len(data)
+    total = len(data) + len(ungraded_items)
     score_0 = sum(1 for item in data if item.get("score") == 0)
     score_1 = sum(1 for item in data if item.get("score") == 1)
     
@@ -389,6 +403,10 @@ def calculate_statistics(output_path):
     log(f"   Total samples: {total}")
     log(f"   Score 0: {score_0}")
     log(f"   Score 1: {score_1}")
+    if ungraded_items:
+        log(f"   Ungraded (judge call failed, counted as score 0): {len(ungraded_items)}")
+        log(f"   ⚠️ {len(ungraded_items)} task(s) have no grade. Rerun with the same --output to grade them "
+            f"before using this Solving Rate.")
     
     if total > 0:
         solving_rate = score_1 / total
@@ -405,6 +423,11 @@ def calculate_statistics(output_path):
             stats["score_1"] += 1
         else:
             stats["score_0"] += 1
+    for item in ungraded_items:
+        category = item.get("metadata", {}).get("context_category", "Unknown")
+        stats = category_stats.setdefault(category, {"total": 0, "score_0": 0, "score_1": 0})
+        stats["total"] += 1
+        stats["score_0"] += 1
     
     if category_stats:
         log("\n📂 Scores by context_category:")
