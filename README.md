@@ -117,6 +117,8 @@ python eval.py --input outputs/<model_output>.jsonl --judge-model gpt-5.1 --reas
 python eval.py --input outputs/<model_output>.jsonl --judge-model gpt-5.1 --reasoning-effort high
 ```
 
+For each nonempty output, `--max-retries` sets the total number of judge attempts (default 3), including the initial request. Transient API failures and malformed grading responses share this budget. For example, a 503 followed by invalid JSON leaves one attempt. A non-retryable response such as 401 ends the attempt immediately.
+
 Evaluation is binary: a task is solved only if the model's response passes **all** associated rubrics. For reasoning models, only the final solution is evaluated; thinking traces are excluded.
 
 ### Data Structure

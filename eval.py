@@ -27,7 +27,7 @@ import time
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from tqdm import tqdm
-from openai import OpenAI
+from openai import APIConnectionError, APIStatusError, OpenAI
 
 
 def get_timestamp():
@@ -75,21 +75,8 @@ def build_rubrics_text(rubrics):
     return "\n".join(lines) if lines else "No specific rubrics provided."
 
 
-def call_judge_api(client, model, rubrics_text, model_output, max_retries=3, retry_delay=3, reasoning_effort=None):
-    """
-    Call judge model API for grading (only handles API call, returns raw text).
-    
-    Args:
-        client: OpenAI client instance
-        model: Judge model name
-        rubrics_text: Formatted rubrics text
-        model_output: Model's response to be graded
-        max_retries: Maximum number of retries for API call
-        retry_delay: Delay between retries (seconds)
-    
-    Returns:
-        result_text: Raw response text from API, or None if failed
-    """
+def call_judge_api(client, model, rubrics_text, model_output, reasoning_effort=None):
+    """Make one judge request and strip any Markdown code fence."""
     grading_prompt = (
         "You are an impartial evaluator. Assess the candidate response against the supplied 【Rubrics】.\n\n"
         "Grading Criteria\n"
@@ -127,35 +114,41 @@ def call_judge_api(client, model, rubrics_text, model_output, max_retries=3, ret
     
     messages = [{"role": "user", "content": grading_prompt}]
     
-    for attempt in range(max_retries):
-        try:
-            create_kwargs = {"model": model, "messages": messages}
-            if reasoning_effort:
-                create_kwargs["reasoning_effort"] = reasoning_effort
-            response = client.chat.completions.create(**create_kwargs)
-            result_text = response.choices[0].message.content.strip()
-            
-            # Remove code block wrapper if present
-            if result_text.startswith("```json"):
-                result_text = result_text[7:]
-            if result_text.startswith("```"):
-                result_text = result_text[3:]
-            if result_text.endswith("```"):
-                result_text = result_text[:-3]
-            result_text = result_text.strip()
-            
-            return result_text
-                
-        except Exception as e:
-            error_msg = str(e)
-            if attempt < max_retries - 1:
-                log(f"   ⚠️ API call failed (attempt {attempt + 1}/{max_retries}): {error_msg[:100]}")
-                time.sleep(retry_delay)
-            else:
-                log(f"   ❌ API call failed after {max_retries} attempts: {error_msg[:100]}")
-                return None
-    
-    return None
+    create_kwargs = {"model": model, "messages": messages}
+    if reasoning_effort:
+        create_kwargs["reasoning_effort"] = reasoning_effort
+    response = client.chat.completions.create(**create_kwargs)
+    if not response.choices:
+        return ""
+    result_text = (response.choices[0].message.content or "").strip()
+    if result_text.startswith("```json"):
+        result_text = result_text[7:]
+    elif result_text.startswith("```"):
+        result_text = result_text[3:]
+    if result_text.endswith("```"):
+        result_text = result_text[:-3]
+    return result_text.strip()
+
+
+def judge_retry_delay(error):
+    """Return seconds to wait for a transient error, or None to stop."""
+    if isinstance(error, APIConnectionError):
+        return 3
+    if not isinstance(error, APIStatusError):
+        return None
+    if error.status_code not in (408, 409, 429) and error.status_code < 500:
+        return None
+    headers = error.response.headers
+    if headers.get("x-should-retry") == "false":
+        return None
+    try:
+        if "retry-after-ms" in headers:
+            delay = float(headers["retry-after-ms"]) / 1000
+        else:
+            delay = float(headers.get("retry-after", "3"))
+    except ValueError:
+        return 3
+    return delay if 0 < delay <= 60 else 3
 
 
 def get_task_id(item):
@@ -186,76 +179,57 @@ def process_single_item(args):
     # Build rubrics text
     rubrics_text = build_rubrics_text(rubrics)
     
-    # JSON parsing retry logic (re-call API if JSON parsing fails)
-    for parse_attempt in range(max_retries):
-        # Call judge API
-        grading_result = call_judge_api(
-            client, judge_model, rubrics_text, model_output, max_retries,
-            reasoning_effort=reasoning_effort
-        )
-        
-        if not grading_result:
-            log(f"   ❌ [idx={idx}] API call failed (attempt {parse_attempt + 1}/{max_retries})")
-            if parse_attempt < max_retries - 1:
-                log(f"      Waiting 2s before retry...")
-                time.sleep(2)
+    # Keep retry state local to this item. The original client may be shared
+    # by workers and the SDK would otherwise retry within each attempt.
+    judge = client.with_options(max_retries=0)
+    for attempt in range(1, max_retries + 1):
+        try:
+            grading_result = call_judge_api(
+                judge, judge_model, rubrics_text, model_output,
+                reasoning_effort=reasoning_effort,
+            )
+        except Exception as e:
+            delay = judge_retry_delay(e)
+            log(f"   [idx={idx}] API call failed (attempt {attempt}/{max_retries}): {str(e)[:100]}")
+            if delay is not None and attempt < max_retries:
+                time.sleep(delay)
                 continue
-            else:
-                # All retries failed
-                result = {
-                    **item,
-                    "idx": idx,
-                    "grading_rationale": "API call failed (counted as score 0)",
-                    "requirement_status": [],
-                    "score": 0
-                }
-                return idx, result, "API call failed" # error
-        
-        # Try to parse JSON
+            error = "API call failed"
+            rationale = "API call failed (counted as score 0)"
+            break
+
         try:
             result_json = json.loads(grading_result)
-            
-            # Validate required field
-            if "Overall Score" not in result_json:
+            if not isinstance(result_json, dict) or "Overall Score" not in result_json:
                 raise ValueError("Missing 'Overall Score' field")
-            
-            # Parse success
-            result = {
-                **item,
-                "idx": idx,
-                "grading_rationale": result_json.get("Grading Rationale", ""),
-                "requirement_status": result_json.get("List of Requirement Satisfaction Status", []),
-                "score": result_json.get("Overall Score", "")
-            }
-            return idx, result, None # None is no error
-            
-        except (json.JSONDecodeError, ValueError) as e:
-            log(f"   ⚠️ [idx={idx}] JSON parse failed (attempt {parse_attempt + 1}/{max_retries}): {e}")
-            log(f"      Raw response: {grading_result[:200]}...")
-            
-            if parse_attempt < max_retries - 1:
-                log(f"      Waiting 2s before re-grading...")
+        except ValueError as e:
+            log(f"   [idx={idx}] JSON parse failed (attempt {attempt}/{max_retries}): {e}")
+            if attempt < max_retries:
                 time.sleep(2)
-            else:
-                log(f"   ❌ [idx={idx}] JSON parse failed after {max_retries} attempts")
-                result = {
-                    **item,
-                    "idx": idx,
-                    "grading_rationale": f"JSON parse failed ({max_retries} attempts): {grading_result[:500]}",
-                    "requirement_status": [],
-                    "score": 0
-                }
-                return idx, result, f"JSON parse failed: {e}" # error
-    
-    # Should not reach here
+                continue
+            error = f"JSON parse failed: {e}"
+            rationale = f"JSON parse failed ({attempt} attempts): {grading_result[:500]}"
+            break
+
+        result = {
+            **item,
+            "idx": idx,
+            "grading_rationale": result_json.get("Grading Rationale", ""),
+            "requirement_status": result_json.get("List of Requirement Satisfaction Status", []),
+            "score": result_json["Overall Score"]
+        }
+        return idx, result, None
+    else:
+        raise ValueError("max_retries must be positive")
+
     result = {
         **item,
         "idx": idx,
-        "grading_rationale": "Unknown error (counted as score 0)",
+        "grading_rationale": rationale,
         "requirement_status": [],
         "score": 0
     }
-    return idx, result, "Unknown error"
+    return idx, result, error
 
 
 def main():
@@ -266,9 +240,11 @@ def main():
     parser.add_argument("--base-url", type=str, default=None, help="API Base URL (optional)")
     parser.add_argument("--api-key", type=str, default=None, help="API Key (optional)")
     parser.add_argument("--workers", type=int, default=1, help="Number of concurrent workers")
-    parser.add_argument("--max-retries", type=int, default=3, help="Max retries per item")
+    parser.add_argument("--max-retries", type=int, default=3, help="Maximum judge attempts per item, including the first request and parse retries")
     parser.add_argument("--reasoning-effort", type=str, default=None, choices=["low", "medium", "high"], help="Reasoning effort for judge model")
     args = parser.parse_args()
+    if args.max_retries < 1:
+        parser.error("--max-retries must be at least 1")
     
     # Set output path
     if args.output is None:
