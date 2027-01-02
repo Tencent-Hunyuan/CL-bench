@@ -119,6 +119,28 @@ python eval.py --input outputs/<model_output>.jsonl --judge-model gpt-5.1 --reas
 
 Evaluation is binary: a task is solved only if the model's response passes **all** associated rubrics. For reasoning models, only the final solution is evaluated; thinking traces are excluded.
 
+### Compare two judges offline
+
+To inspect judge sensitivity, grade the same saved model outputs twice and run the comparison locally.
+
+```bash
+python compare_judges.py outputs/first_graded.jsonl outputs/second_graded.jsonl
+```
+
+The JSON report lists rates in file order. It pairs tasks by `metadata.task_id`
+(falling back to `idx`) and requires identical IDs, messages, answers and ordered
+rubrics. Use the full graded files. A task missing from both files cannot be
+detected.
+
+- `solving_rate` uses the recorded binary scores across all paired tasks.
+  `flips` lists the IDs that changed in each direction.
+- `macro_rubric_pass_rate` averages the fraction of yes answers within each
+  task, giving each task equal weight. Both judges must have one yes/no answer
+  per nonblank criterion. Check `rubric_pairs` and the excluded IDs when
+  comparing coverage. With no eligible pairs, both rates are null.
+- `score_status_conflicts` lists cases where the recorded score differs from
+  the all-yes rule. The report preserves the recorded score in those cases.
+
 ### Data Structure
 
 Both datasets use the same JSONL format:
